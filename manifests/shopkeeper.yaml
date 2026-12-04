@@ -1,0 +1,98 @@
+# Agentify manifest for ShopKeeper 2009.
+# Declarative: no change to the legacy app, no new backend. Drafted by `agentify scan`, then reviewed by a human.
+app:
+  name: ShopKeeper 2009
+  purpose: Inventory, customer credit and order desk of a two-wheeler spare-parts distributor.
+  base_url: ${SK_URL:-http://127.0.0.1:5009}
+  auth:
+    type: form_login
+    path: /cgi/login.cgi
+    fields: {u: "${SK_USER:-admin}", p: "${SK_PASS:-admin123}"}
+    expired_marker: "ERR 09"
+  errors:
+    "ERR 01": {message: "Login to the legacy app failed.", hint: "Check SK_USER / SK_PASS.", retry: false}
+    "ERR 21": {message: "No item with that SKU.", hint: "Call list_inventory to find valid SKUs.", retry: false}
+    "ERR 31": {message: "No customer with that ID.", hint: "Customer IDs look like C001.", retry: false}
+    "ERR 41": {message: "Quantity must be a positive whole number.", retry: false}
+    "ERR 42": {message: "Not enough stock for this order.", hint: "Lower the quantity or pick another SKU.", retry: false}
+    "ERR 51": {message: "Order would exceed the customer's credit limit.", hint: "Check get_customer for credit headroom.", retry: false}
+    "ERR 61": {message: "No order with that ID.", retry: false}
+    "ERR 62": {message: "Order is already shipped or cancelled.", retry: false}
+    "ERR 99": {message: "Legacy app rejected the action code.", retry: false}
+
+policy:
+  max_writes_per_minute: 10
+  confirm_ttl_seconds: 300
+  redact: [phone]            # never hand raw phone numbers to the model
+
+tools:
+  - name: list_inventory
+    description: List stock items with quantity on hand, reorder level, price in rupees and whether each needs reordering.
+    risk: read
+    input:
+      warehouse: {type: integer, description: "Warehouse number (1 or 2). Omit for all.", optional: true}
+    request: {method: GET, path: /cgi/inv.php, params: {act: LST, wh: "{warehouse}"}}
+    response:
+      format: pipe_rows
+      fields: [sku, name, qty_on_hand:int, reorder_level:int, price_inr:paise, warehouse:int]
+      computed: {needs_reorder: "qty_on_hand < reorder_level"}
+
+  - name: get_item
+    description: Get one stock item by SKU.
+    risk: read
+    input:
+      sku: {type: string, description: "SKU, e.g. TYR-9017"}
+    request: {method: GET, path: /cgi/inv.php, params: {act: ONE, s: "{sku}"}}
+    response:
+      format: pipe_row
+      fields: [sku, name, qty_on_hand:int, reorder_level:int, price_inr:paise, warehouse:int]
+
+  - name: get_customer
+    description: Get a customer's name, credit limit, credit used and remaining credit headroom (rupees).
+    risk: read
+    input:
+      customer_id: {type: string, description: "Customer ID, e.g. C001"}
+    request: {method: GET, path: /cgi/cst.php, params: {c: "{customer_id}"}}
+    response:
+      format: kv
+      rename: {CID: customer_id, NM: name, PH: phone:phone, CRL: credit_limit_inr:paise, CRU: credit_used_inr:paise}
+      computed: {credit_headroom_inr: "credit_limit_inr - credit_used_inr"}
+
+  - name: list_orders
+    description: List orders, newest first, optionally for one customer. Status is decoded to NEW/PACKED/SHIPPED/CANCELLED and dates to ISO.
+    risk: read
+    input:
+      customer_id: {type: string, optional: true}
+    request: {method: GET, path: /cgi/ord.asp, params: {act: Q, c_id: "{customer_id}"}}
+    response:
+      format: pipe_rows
+      fields: [order_id:int, customer_id, sku, qty:int, amount_inr:paise, "status:enum(1=NEW,2=PACKED,3=SHIPPED,4=CANCELLED)", date:ddmmyy]
+
+  - name: create_order
+    description: Place an order. Two-step - first call returns a preview and confirm_token; call again with the token to execute.
+    risk: write
+    input:
+      customer_id: {type: string}
+      sku: {type: string}
+      qty: {type: integer, minimum: 1}
+    preview:
+      lookups:
+        item: {tool: get_item, args: {sku: "{sku}"}}
+        customer: {tool: get_customer, args: {customer_id: "{customer_id}"}}
+      compute: {amount_inr: "qty * item.price_inr"}
+      checks:
+        - {expr: "qty <= item.qty_on_hand", message: "Only {item.qty_on_hand} in stock."}
+        - {expr: "amount_inr <= customer.credit_headroom_inr", message: "Needs Rs {amount_inr} but headroom is Rs {customer.credit_headroom_inr}."}
+      summary: "Order {qty} x {item.name} for {customer.name}: Rs {amount_inr}"
+    request: {method: POST, path: /cgi/ord.asp, form: {act: NEW, c_id: "{customer_id}", sku: "{sku}", q: "{qty}", ref: "{_idempotency_key}"}}
+    response: {format: pipe_row, fields: [ok, order_id:int, flag]}
+
+  - name: cancel_order
+    description: Cancel an order that is not shipped. Destructive - needs a confirm_token AND a human approval.
+    risk: destructive
+    input:
+      order_id: {type: integer}
+    preview:
+      summary: "Cancel order #{order_id} (restocks items and releases customer credit)"
+    request: {method: POST, path: /cgi/ord.asp, form: {act: CXL, oid: "{order_id}"}}
+    response: {format: pipe_row, fields: [ok, order_id:int, flag]}
